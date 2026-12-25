@@ -1,0 +1,132 @@
+---
+argument_specs:
+  main:
+    short_description: Opt-in guest precheck for a VMware to OpenStack migration
+    description:
+      - Exports a VM's disks with nbdkit, runs C(virt-inspector) across all of them, and
+        reports the risks, a rough duration and the settings the operator may want to apply.
+      - Advisory only. Nothing is applied automatically, and it is not part of the
+        migration path.
+      - Loop it over C(vms_list) with C(vm_name) as the loop variable. Everything else comes
+        from the variables the collection already defines, or from the module's own vCenter
+        session.
+      - Runs on the conversion host. Takes and removes a VMware snapshot of the source VM.
+    options:
+
+      guest_inspect_vmware_insecure:
+        type: bool
+        required: false
+        description: Skip TLS verification for vCenter. Defaults to C(vmware_insecure).
+
+      guest_inspect_vddk_path:
+        type: str
+        required: false
+        description:
+          - Inventory folder the VM lives in - what the rest of the kit calls C(vddkpath).
+          - Normally left alone. The role fills it from the C(hw_folder) in
+            C(export_metadata)'s C(guest_info.json) when that file exists, and otherwise
+            the module searches the inventory by name.
+          - Set it by hand only when several VMs share a name.
+
+      guest_inspect_libdir:
+        type: str
+        required: false
+        description: VMware VDDK library directory. Defaults to C(libdir).
+
+      guest_inspect_transport:
+        type: str
+        required: false
+        description:
+          - Transport the migration will use, for the duration estimate. Defaults to
+            C(transport).
+
+      guest_inspect_debug:
+        type: bool
+        required: false
+        description: Verbose module logging. Defaults to C(debug).
+
+      guest_inspect_custom_nbdkit_plugin:
+        type: str
+        required: false
+        description: Custom nbdkit plugin. Defaults to C(custom_nbdkit_plugin).
+
+      guest_inspect_nbdkit_options:
+        type: dict
+        required: false
+        description: Extra nbdkit options. Defaults to C(nbdkit_options).
+
+      guest_inspect_runs_v2v:
+        type: bool
+        required: false
+        description:
+          - Whether C(virt-v2v-in-place) will run, which adds a large near-fixed cost of
+            roughly 380 s to the estimate. Derived from C(skip_conversion).
+
+      guest_inspect_output_dir:
+        type: str
+        required: false
+        description: Where the XML and JSON artifacts are written on the controller.
+
+      guest_inspect_no_applications:
+        type: bool
+        required: false
+        default: false
+        description:
+          - Skip the guest package list for speed, at the cost of the cloud-init,
+            qemu-guest-agent and VMware-tools rules.
+
+      guest_inspect_fail_on_blocker:
+        type: bool
+        required: false
+        default: false
+        description:
+          - Fail the play when a blocking finding is raised. Off by default - the role
+            shows risks rather than deciding. Turn it on to gate an AAP workflow.
+
+      guest_inspect_timeout:
+        type: int
+        required: false
+        default: 1800
+        description:
+          - Seconds allowed for the inspection. Without C(/dev/kvm) libguestfs falls back
+            to TCG emulation and needs considerably longer.
+
+      guest_inspect_conversion_host_distro:
+        type: str
+        required: false
+        description:
+          - Distro ID of the conversion host, used by the BTRFS rule. Defaults to the
+            gathered facts of the host running virt-inspector.
+
+      guest_inspect_support_matrix:
+        type: dict
+        required: false
+        default: {}
+        description: Overrides or extensions to the built-in distro support matrix.
+
+      guest_inspect_throughput_mib_s:
+        type: dict
+        required: false
+        default: {}
+        description:
+          - Per-transport throughput overrides in MiB/s. Defaults are lab measurements
+            from C(PROXY_VM_MIGRATION_PATH.md) section 16 and describe one network.
+
+      guest_inspect_set_stats:
+        type: bool
+        required: false
+        default: true
+        description:
+          - Publish the report with C(set_stats) so it appears in the AAP/AWX job
+            artifacts panel and reaches downstream workflow nodes.
+
+      guest_inspect_set_stats_include_guests:
+        type: bool
+        required: false
+        default: false
+        description:
+          - Include the parsed guest detail (every package, filesystem and mountpoint)
+            in what C(set_stats) publishes.
+          - Off by default. On the lab RHEL 9.4 guest that is 447 packages, 34 KB of JSON
+            against 2.7 KB for the rest of the report, written to the AWX event database
+            once per VM. The full version always goes to C(guest_inspect.json).

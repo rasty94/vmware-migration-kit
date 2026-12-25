@@ -1,0 +1,216 @@
+---
+# Opt-in precheck for one VM. Loop it over vms_list with vm_name as the loop
+# variable, the way gather_guest_metadata.yml already does.
+#
+# Deliberately not part of the migration path. Migration wall-clock is the
+# thing being optimised there, and this buys the migration itself nothing.
+#
+# Runs on the conversion host: that is where nbdkit, the VDDK libraries and
+# guestfs-tools are. The module owns the whole lifetime - snapshot, nbdkit,
+# virt-inspector, teardown - because nbdkit is started with --exit-with-parent
+# and would not survive a module that merely started it.
+
+- name: Check that virt-inspector is available
+  ansible.builtin.command: virt-inspector --version
+  register: guest_inspect_version
+  changed_when: false
+  failed_when: false
+
+- name: Fail when guestfs-tools is missing
+  ansible.builtin.fail:
+    msg: >-
+      virt-inspector was not found on {{ inventory_hostname }}. Install the
+      guestfs-tools package on the conversion host.
+  when: guest_inspect_version.rc != 0
+
+- name: Check for hardware acceleration
+  ansible.builtin.stat:
+    path: /dev/kvm
+  register: guest_inspect_kvm
+
+- name: Warn when libguestfs will fall back to emulation
+  ansible.builtin.debug:
+    msg: >-
+      /dev/kvm is not present, so the libguestfs appliance runs under TCG
+      emulation. Inspection will take minutes rather than seconds. If this
+      conversion host is itself a VM, enable nested virtualisation.
+  when: not guest_inspect_kvm.stat.exists
+
+# The inventory path is what the rest of the kit calls vddkpath, and it reads
+# it out of the guest_info.json that export_metadata dumps (see
+# import_workloads/tasks/nbdkit.yml). Reuse that when it is there: it is exact,
+# and it disambiguates VMs that share a name across datacenters or folders.
+#
+# When it is not there - a precheck is often the first thing anyone runs - the
+# module searches the inventory by name instead. There is no sane default to
+# fall back on: "/ha-datacenter/vm" is the standalone-ESXi layout, and a
+# vCenter uses "/<datacenter>/vm/<folders...>".
+- name: Look for metadata exported earlier
+  ansible.builtin.stat:
+    path: "{{ os_migrate_vmw_data_dir | default('/opt/os-migrate') }}/{{ vm_name }}/guest_info.json"
+  register: guest_inspect_metadata
+  delegate_to: localhost
+
+- name: Read the VM inventory path from the exported metadata
+  when: guest_inspect_metadata.stat.exists
+  block:
+    - name: Slurp guest_info.json
+      ansible.builtin.slurp:
+        src: "{{ guest_inspect_metadata.stat.path }}"
+      register: guest_inspect_guest_info
+      delegate_to: localhost
+
+    - name: Set the VM inventory path
+      ansible.builtin.set_fact:
+        guest_inspect_vddk_path: >-
+          {{ (guest_inspect_guest_info.content | b64decode | from_json).hw_folder | default('') }}
+
+- name: Inspect the guest
+  # Exports every disk with nbdkit and runs virt-inspector across all of them.
+  # Takes a VMware snapshot of the source VM and removes it again: VDDK cannot
+  # read the disks of a powered-on VM without one.
+  os_migrate.vmware_migration_kit.guest_inspect:
+    server: "{{ vcenter_hostname }}"
+    user: "{{ vcenter_username }}"
+    password: "{{ vcenter_password }}"
+    vmname: "{{ vm_name }}"
+    vddkpath: "{{ guest_inspect_vddk_path }}"
+    libdir: "{{ guest_inspect_libdir }}"
+    vmware_insecure: "{{ guest_inspect_vmware_insecure }}"
+    custom_nbdkit_plugin: "{{ guest_inspect_custom_nbdkit_plugin }}"
+    nbdkit_options: "{{ guest_inspect_nbdkit_options }}"
+    no_applications: "{{ guest_inspect_no_applications }}"
+    inspect_timeout: "{{ guest_inspect_timeout }}"
+    debug: "{{ guest_inspect_debug }}"
+  register: guest_inspect_result
+
+- name: Warn when a snapshot was left behind
+  ansible.builtin.debug:
+    msg: >-
+      A VMware snapshot was created on {{ vm_name }} and could not be removed.
+      Remove it by hand before migrating, or the migration will stack another
+      snapshot on top of it.
+  when:
+    - guest_inspect_result.facts.snapshot_taken | default(false) | bool
+    - not (guest_inspect_result.facts.snapshot_removed | default(false) | bool)
+
+- name: Turn the XML into risks, an estimate and suggested settings
+  ansible.builtin.set_fact:
+    guest_inspect_report: >-
+      {{ guest_inspect_result.xml
+         | os_migrate.vmware_migration_kit.virt_inspector_report(
+             expected_disk_count=guest_inspect_result.facts.disk_count,
+             conversion_host_distro=guest_inspect_conversion_host_distro,
+             support_matrix=guest_inspect_support_matrix,
+             vsphere_firmware=guest_inspect_result.facts.firmware,
+             provisioned_bytes=guest_inspect_result.facts.provisioned_bytes,
+             used_bytes=guest_inspect_result.facts.used_bytes,
+             used_bytes_source=guest_inspect_result.facts.used_bytes_source,
+             transport=guest_inspect_transport,
+             runs_v2v=guest_inspect_runs_v2v,
+             throughput_mib_s=guest_inspect_throughput_mib_s) }}
+
+- name: Ensure the artifact directory exists
+  ansible.builtin.file:
+    path: "{{ guest_inspect_output_dir }}"
+    state: directory
+    mode: '0755'
+  delegate_to: localhost
+
+- name: Save the raw virt-inspector XML
+  ansible.builtin.copy:
+    content: "{{ guest_inspect_result.xml }}"
+    dest: "{{ guest_inspect_output_dir }}/virt-inspector.xml"
+    mode: '0644'
+  delegate_to: localhost
+
+- name: Save the precheck report
+  ansible.builtin.copy:
+    content: "{{ guest_inspect_report | to_nice_json }}"
+    dest: "{{ guest_inspect_output_dir }}/guest_inspect.json"
+    mode: '0644'
+  delegate_to: localhost
+
+- name: Render the human-readable summary
+  ansible.builtin.set_fact:
+    guest_inspect_summary: "{{ lookup('ansible.builtin.template', 'summary.txt.j2') }}"
+  vars:
+    report: "{{ guest_inspect_report }}"
+    facts: "{{ guest_inspect_result.facts }}"
+    vm: "{{ vm_name }}"
+
+- name: Show the inspection summary
+  ansible.builtin.debug:
+    msg: "{{ guest_inspect_summary.split('\n') }}"
+
+# One compact row per VM, accumulated across the loop so wave_summary.yml can
+# print a single table at the end. A 50-VM wave is 2000 lines of per-VM output
+# otherwise, which nobody reads.
+- name: Add this VM to the wave summary
+  ansible.builtin.set_fact:
+    guest_inspect_wave: "{{ guest_inspect_wave | default([]) + [guest_inspect_wave_row] }}"
+  vars:
+    guest_inspect_derived: "{{ guest_inspect_report.derived }}"
+    guest_inspect_suggested: "{{ guest_inspect_report.derived.suggested_volume_image_properties }}"
+    guest_inspect_wave_row:
+      vm: "{{ vm_name }}"
+      os: >-
+        {{ (guest_inspect_suggested.os_distro | default('unknown')) ~ ' ' ~
+           (guest_inspect_suggested.os_version | default('')) }}
+      disks_inspected: "{{ guest_inspect_derived.disks_detected | length }}"
+      disks_total: "{{ guest_inspect_result.facts.disk_count | default(0) }}"
+      used_bytes: "{{ guest_inspect_result.facts.used_bytes | default(0) }}"
+      estimate_seconds: "{{ guest_inspect_report.estimate.total_seconds | default(0) }}"
+      estimate_human: "{{ guest_inspect_report.estimate.human | default('n/a') }}"
+      blocker: "{{ guest_inspect_report.summary.blocker }}"
+      warning: "{{ guest_inspect_report.summary.warning }}"
+      info: "{{ guest_inspect_report.summary.info }}"
+      ok: "{{ guest_inspect_report.ok }}"
+      blocker_codes: >-
+        {{ guest_inspect_report.findings | selectattr('severity', 'equalto', 'blocker')
+           | map(attribute='code') | list }}
+      warning_codes: >-
+        {{ guest_inspect_report.findings | selectattr('severity', 'equalto', 'warning')
+           | map(attribute='code') | list }}
+      info_codes: >-
+        {{ guest_inspect_report.findings | selectattr('severity', 'equalto', 'info')
+           | map(attribute='code') | list }}
+      snapshot_ok: >-
+        {{ (not guest_inspect_result.facts.snapshot_taken | default(false))
+           or (guest_inspect_result.facts.snapshot_removed | default(false)) }}
+
+# set_stats puts this in the Artifacts panel of the AAP/AWX job and hands it to
+# every downstream node of the workflow.
+#
+# The "guests" key is dropped by default. It carries every package parsed out
+# of the guest - 447 of them on the lab RHEL 9.4 VM, which is 34 KB of JSON
+# against 2.7 KB for the rest of the report. Multiplied by a migration wave
+# that is a lot of payload in the AWX event database to carry data nobody
+# reads there; the full version is in guest_inspect.json either way.
+- name: Publish the report to AAP/AWX artifacts
+  ansible.builtin.set_stats:
+    data: >-
+      {{ {'guest_inspect_' ~ (vm_name | regex_replace('[^A-Za-z0-9_]', '_')):
+          guest_inspect_stats} }}
+    aggregate: true
+    per_host: false
+  vars:
+    guest_inspect_stats: >-
+      {{ guest_inspect_report if guest_inspect_set_stats_include_guests | bool
+         else guest_inspect_report | dict2items
+              | rejectattr('key', 'equalto', 'guests') | items2dict }}
+  when: guest_inspect_set_stats | bool
+
+# Off by default. The role's job is to show the risks, not to decide for you.
+# Turn it on to use the precheck as a gate in an AAP workflow.
+- name: Fail when a blocking risk was found
+  ansible.builtin.fail:
+    msg: >-
+      {{ vm_name }} has {{ guest_inspect_report.summary.blocker }}
+      blocking finding(s): {{ guest_inspect_report.findings
+                              | selectattr('severity', 'equalto', 'blocker')
+                              | map(attribute='code') | join(', ') }}.
+      See {{ guest_inspect_output_dir }}/guest_inspect.json
+  when:
+    - guest_inspect_fail_on_blocker | bool
+    - not guest_inspect_report.ok

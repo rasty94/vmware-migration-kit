@@ -1,0 +1,68 @@
+---
+# Opt-in precheck. Never included by the normal migration path: migration
+# wall-clock is what matters there, and this buys the migration itself nothing.
+# Run it deliberately, read the report, then migrate.
+#
+# Everything the report needs comes from the guest_inspect module, which holds
+# one vCenter session and returns the XML plus the firmware, disk count and
+# sizes in a single call. The role therefore reuses the variables the kit
+# already has and adds almost nothing of its own.
+
+# ---------------------------------------------------------------------------
+# Reused from the rest of the collection
+# ---------------------------------------------------------------------------
+guest_inspect_vmware_insecure: "{{ vmware_insecure | default(false) | bool }}"
+# Inventory folder the VM lives in - what the rest of the kit calls vddkpath.
+# Left empty on purpose: the role fills it from the hw_folder in
+# export_metadata's guest_info.json when that exists, and otherwise the module
+# searches the inventory by name. There is no sane default, since
+# "/ha-datacenter/vm" is the standalone-ESXi layout while a vCenter uses
+# "/<datacenter>/vm/<folders...>".
+guest_inspect_vddk_path: ""
+guest_inspect_libdir: "{{ libdir | default('/usr/lib/vmware-vix-disklib') }}"
+guest_inspect_transport: "{{ transport | default('vddk') }}"
+guest_inspect_debug: "{{ debug | default(false) | bool }}"
+guest_inspect_custom_nbdkit_plugin: "{{ custom_nbdkit_plugin | default('') }}"
+guest_inspect_nbdkit_options: "{{ nbdkit_options | default({}) }}"
+guest_inspect_runs_v2v: "{{ not (skip_conversion | default(false) | bool) }}"
+guest_inspect_output_dir: "{{ os_migrate_vmw_data_dir | default('/opt/os-migrate') }}/{{ vm_name }}"
+
+# ---------------------------------------------------------------------------
+# Specific to the precheck
+# ---------------------------------------------------------------------------
+# Skip the guest package list. Faster on a guest with many packages (the lab
+# RHEL 9.4 guest has 447 RPMs), at the cost of the cloud-init, guest-agent and
+# VMware-tools rules.
+guest_inspect_no_applications: false
+
+# Whether a blocking finding should fail the play. Off by default: the job of
+# this role is to show risks, not to decide for you. Turn it on to use the
+# precheck as a gate in an AAP workflow.
+guest_inspect_fail_on_blocker: false
+
+# Seconds allowed for the inspection. Without /dev/kvm the libguestfs appliance
+# runs under TCG emulation and needs considerably longer.
+guest_inspect_timeout: 1800
+
+# Distro of the conversion host, used by the BTRFS rule. Defaults to the facts
+# of the host actually running virt-inspector.
+guest_inspect_conversion_host_distro: "{{ ansible_facts['distribution'] | default('') | lower }}"
+
+# Override or extend the built-in distro support matrix, for example:
+#   {"almalinux": {"min_major": 8}}
+guest_inspect_support_matrix: {}
+
+# Per-transport throughput overrides in MiB/s, for a site that has measured its
+# own. Defaults come from PROXY_VM_MIGRATION_PATH.md section 16.
+guest_inspect_throughput_mib_s: {}
+
+# Publish the report through set_stats, so it shows up in the AAP/AWX job
+# artifacts panel and reaches downstream workflow nodes.
+guest_inspect_set_stats: true
+
+# Include the parsed guest detail (every package, filesystem and mountpoint) in
+# what set_stats publishes. Off by default: on the lab RHEL 9.4 guest that is
+# 447 packages, 34 KB of JSON against 2.7 KB for the rest of the report, and it
+# all lands in the AWX event database once per VM. The full version is always
+# written to guest_inspect.json regardless.
+guest_inspect_set_stats_include_guests: false
